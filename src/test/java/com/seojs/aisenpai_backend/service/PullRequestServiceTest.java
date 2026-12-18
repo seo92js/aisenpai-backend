@@ -2,6 +2,7 @@ package com.seojs.aisenpai_backend.service;
 
 import tools.jackson.databind.ObjectMapper;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.transaction.PlatformTransactionManager;
 import com.seojs.aisenpai_backend.github.dto.WebhookPayloadDto;
 import com.seojs.aisenpai_backend.github.dto.ChangedFileDto;
 import com.seojs.aisenpai_backend.github.dto.GitTreeResponseDto;
@@ -22,6 +23,7 @@ import com.seojs.aisenpai_backend.github.service.TokenEncryptionService;
 import com.seojs.aisenpai_backend.pullrequest.dto.PullRequestResponseDto;
 import com.seojs.aisenpai_backend.pullrequest.dto.ReviewContextDto;
 import com.seojs.aisenpai_backend.pullrequest.dto.ReviewRequestDto;
+import com.seojs.aisenpai_backend.pullrequest.dto.AutoReviewRequestedEvent;
 import com.seojs.aisenpai_backend.pullrequest.entity.PullRequest;
 import com.seojs.aisenpai_backend.pullrequest.repository.PullRequestRepository;
 import com.seojs.aisenpai_backend.pullrequest.service.ReviewFindingValidationService;
@@ -80,6 +82,9 @@ class PullRequestServiceTest {
     @Mock
     private CodeGraphIndexService codeGraphIndexService;
 
+    @Mock
+    private PlatformTransactionManager transactionManager;
+
     private PullRequestService pullRequestService;
     private ReviewFindingValidationService reviewFindingValidationService;
 
@@ -90,7 +95,7 @@ class PullRequestServiceTest {
         pullRequestService = new PullRequestService(pullRequestRepository, githubService,
                 webhookSecurityService, objectMapper, eventPublisher, tokenEncryptionService,
                 notificationService, reviewContextService, reviewFindingValidationService,
-                repositoryAiSettingsService, repositoryCacheService, codeGraphIndexService);
+                repositoryAiSettingsService, repositoryCacheService, codeGraphIndexService, transactionManager);
     }
 
     private RepositoryAiSettings repositorySettings(Long repositoryId, String owner, String repo,
@@ -578,7 +583,7 @@ class PullRequestServiceTest {
                 webhookSecurityService, new ObjectMapper(), eventPublisher, tokenEncryptionService,
                 notificationService, reviewContextService,
                 new ReviewFindingValidationService(new ReviewAnchorService()), repositoryAiSettingsService,
-                repositoryCacheService, codeGraphIndexService);
+                repositoryCacheService, codeGraphIndexService, transactionManager);
 
         GithubAccount account = GithubAccount.builder()
                 .loginId("user")
@@ -653,7 +658,7 @@ class PullRequestServiceTest {
                 webhookSecurityService, new ObjectMapper(), eventPublisher, tokenEncryptionService,
                 notificationService, reviewContextService,
                 new ReviewFindingValidationService(new ReviewAnchorService()), repositoryAiSettingsService,
-                repositoryCacheService, codeGraphIndexService);
+                repositoryCacheService, codeGraphIndexService, transactionManager);
 
         GithubAccount account = GithubAccount.builder()
                 .loginId("user")
@@ -760,7 +765,7 @@ class PullRequestServiceTest {
                 webhookSecurityService, new ObjectMapper(), eventPublisher, tokenEncryptionService,
                 notificationService, reviewContextService,
                 new ReviewFindingValidationService(new ReviewAnchorService()), repositoryAiSettingsService,
-                repositoryCacheService, codeGraphIndexService);
+                repositoryCacheService, codeGraphIndexService, transactionManager);
 
         GithubAccount account = GithubAccount.builder()
                 .loginId("user")
@@ -823,7 +828,7 @@ class PullRequestServiceTest {
                 webhookSecurityService, new ObjectMapper(), eventPublisher, tokenEncryptionService,
                 notificationService, reviewContextService,
                 new ReviewFindingValidationService(new ReviewAnchorService()), repositoryAiSettingsService,
-                repositoryCacheService, codeGraphIndexService);
+                repositoryCacheService, codeGraphIndexService, transactionManager);
 
         GithubAccount account = GithubAccount.builder()
                 .loginId("user")
@@ -1035,19 +1040,291 @@ class PullRequestServiceTest {
         when(githubService.getRepositoryTree(accessToken, owner, repo, "base", true)).thenReturn(treeDto);
         when(reviewContextService.buildReviewContext(eq(repoId), eq(accessToken), eq(owner), eq(repo), eq(prNumber), eq(prInfo),
                 eq(List.of(changedFile)), eq(treeDto), anyList())).thenReturn(reviewContext);
+        when(tokenEncryptionService.encryptToken(accessToken)).thenReturn("encrypted-access-token");
 
         // when
         pullRequestService.review(owner, repo, prNumber, accessToken, "gpt-4o-mini");
+
+        // PR 정보는 row 락을 잡은 뒤 조회해야 그 사이 커밋된 웹훅 상태를 덮어쓰지 않는다
+        var lockThenFetch = inOrder(pullRequestRepository, githubService);
+        lockThenFetch.verify(pullRequestRepository).findWithLockByRepositoryIdAndPrNumber(repoId, prNumber);
+        lockThenFetch.verify(githubService).getPullRequestInfo(accessToken, owner, repo, prNumber);
 
         // then
         ArgumentCaptor<Object> eventCaptor = ArgumentCaptor.forClass(Object.class);
         verify(eventPublisher).publishEvent(eventCaptor.capture());
         ReviewRequestDto event = (ReviewRequestDto) eventCaptor.getValue();
+        assertEquals("encrypted-access-token", event.getEncryptedGithubToken());
+        assertEquals("encrypted-key", event.getEncryptedOpenAiKey());
+        assertEquals(settings.getIgnorePatternsAsList(), event.getIgnorePatterns());
+        // 컨텍스트 수집(GitHub 호출)은 락 트랜잭션 두 개 사이, 즉 트랜잭션 밖에서 수행된다
+        verify(transactionManager, times(2)).commit(any());
         assertEquals(reviewContext, event.getReviewContext());
         assertEquals("- blob: src/App.java\n", event.getRepositoryTree());
         assertEquals("head", event.getReviewStartedHeadSha());
         assertNotNull(event.getReviewRunId());
         assertEquals(event.getReviewRunId(), pr.getReviewRunId());
         assertEquals(PullRequest.ReviewStatus.IN_PROGRESS, pr.getStatus());
+    }
+
+    @Test
+    void review_HeadMovedWhileCollectingContext_DoesNotStartReview() {
+        // given
+        Long repoId = 1L;
+        Integer prNumber = 1;
+        String owner = "user";
+        String repo = "repo";
+        String accessToken = "token";
+
+        GithubAccount account = GithubAccount.builder().loginId(owner).build();
+        RepositoryAiSettings settings = repositorySettings(repoId, owner, repo, account);
+        settings.updateOpenAiKey("encrypted-key");
+        PullRequest pr = PullRequest.builder()
+                .repositoryId(repoId).repositoryName(repo).githubAccount(account).prNumber(prNumber)
+                .action("opened").status(PullRequest.ReviewStatus.PENDING).headSha("head").baseSha("base")
+                .build();
+
+        PullRequestInfoDto prInfo = new PullRequestInfoDto();
+        PullRequestInfoDto.PullRequestRefDto head = new PullRequestInfoDto.PullRequestRefDto();
+        head.setSha("head");
+        prInfo.setHead(head);
+        prInfo.setState("open");
+
+        when(githubService.getRepositoryId(accessToken, owner, repo)).thenReturn(repoId);
+        when(pullRequestRepository.findWithLockByRepositoryIdAndPrNumber(repoId, prNumber)).thenReturn(Optional.of(pr));
+        when(githubService.getPullRequestInfo(accessToken, owner, repo, prNumber)).thenReturn(prInfo);
+        when(githubService.getChangedFiles(accessToken, owner, repo, prNumber)).thenReturn(List.of());
+        when(repositoryAiSettingsService.getConfiguredForReview(repoId)).thenReturn(settings);
+        // 컨텍스트 수집 도중 synchronize 웹훅이 들어와 head가 바뀐 상황
+        when(reviewContextService.buildReviewContext(any(), any(), any(), any(), any(), any(), anyList(), any(), anyList()))
+                .thenAnswer(invocation -> {
+                    pr.updatePullRequestSnapshot("synchronize", PullRequest.PullRequestState.OPEN, "newer-head", "base");
+                    return ReviewContextDto.builder().changedFiles(List.of()).relatedFiles(List.of()).build();
+                });
+
+        // when
+        pullRequestService.review(owner, repo, prNumber, accessToken, null);
+
+        // then
+        verify(eventPublisher, never()).publishEvent(any());
+        assertEquals(PullRequest.ReviewStatus.PENDING, pr.getStatus());
+        assertNull(pr.getReviewRunId());
+    }
+
+    @Test
+    void review_MergedPr_KeepsMergedState() {
+        // given
+        Long repoId = 1L;
+        Integer prNumber = 1;
+        GithubAccount account = GithubAccount.builder().loginId("user").build();
+        PullRequest pr = PullRequest.builder()
+                .repositoryId(repoId).repositoryName("repo").githubAccount(account).prNumber(prNumber)
+                .action("closed").status(PullRequest.ReviewStatus.COMPLETED).headSha("head").baseSha("base")
+                .prState(PullRequest.PullRequestState.MERGED)
+                .build();
+        PullRequestInfoDto prInfo = new PullRequestInfoDto();
+        prInfo.setState("closed");
+        prInfo.setMerged(true);
+
+        when(githubService.getRepositoryId("token", "user", "repo")).thenReturn(repoId);
+        when(pullRequestRepository.findWithLockByRepositoryIdAndPrNumber(repoId, prNumber)).thenReturn(Optional.of(pr));
+        when(githubService.getPullRequestInfo("token", "user", "repo", prNumber)).thenReturn(prInfo);
+
+        // when
+        pullRequestService.review("user", "repo", prNumber, "token", null);
+
+        // then
+        assertEquals(PullRequest.PullRequestState.MERGED, pr.getPrState());
+        verify(eventPublisher, never()).publishEvent(any());
+    }
+
+    @Test
+    void processAndSaveWebhook_NewPrWithAutoReview_PublishesEventWithoutReviewingInWebhookRequest() throws Exception {
+        // given
+        String payload = "{}";
+        Long repoId = 100L;
+        String repoName = "test-repo";
+        String ownerLogin = "test-owner";
+        Integer prNumber = 10;
+
+        WebhookPayloadDto dto = mock(WebhookPayloadDto.class);
+        RepositoryDto repoDto = new RepositoryDto(repoId, repoName, ownerLogin, new UserDto(ownerLogin, 1, "url"));
+        PullRequestDto prDto = new PullRequestDto(prNumber, "title", "body", "open",
+                new UserDto(ownerLogin, 1, "url"), "url", "diff");
+        when(dto.getAction()).thenReturn("opened");
+        when(dto.getRepository()).thenReturn(repoDto);
+        when(dto.getPullRequest()).thenReturn(prDto);
+        when(objectMapper.readValue(payload, WebhookPayloadDto.class)).thenReturn(dto);
+        when(pullRequestRepository.findWithLockByRepositoryIdAndPrNumber(repoId, prNumber)).thenReturn(Optional.empty());
+
+        GithubAccount account = GithubAccount.builder().loginId(ownerLogin).accessToken("encrypted").build();
+        RepositoryAiSettings settings = repositorySettings(repoId, ownerLogin, repoName, account);
+        settings.updateReviewSettings(null, null, null, true, false, "gpt-4o-mini");
+        when(repositoryAiSettingsService.getRequired(repoId)).thenReturn(settings);
+
+        // when
+        pullRequestService.processAndSaveWebhook(payload, "sig");
+
+        // then
+        verify(eventPublisher).publishEvent(new AutoReviewRequestedEvent(repoId, prNumber));
+        verify(githubService, never()).getPullRequestInfo(any(), any(), any(), anyInt());
+        verify(githubService, never()).getChangedFiles(any(), any(), any(), anyInt());
+    }
+
+    @Test
+    void updateAiReview_AutoPost_PostsToGithubOnlyAfterCommit() {
+        // given
+        Long repoId = 1L;
+        Integer prNumber = 1;
+        PullRequestService service = new PullRequestService(pullRequestRepository, githubService,
+                webhookSecurityService, new ObjectMapper(), eventPublisher, tokenEncryptionService,
+                notificationService, reviewContextService,
+                new ReviewFindingValidationService(new ReviewAnchorService()), repositoryAiSettingsService,
+                repositoryCacheService, codeGraphIndexService, transactionManager);
+
+        GithubAccount account = GithubAccount.builder().loginId("user").accessToken("encrypted-token").build();
+        RepositoryAiSettings settings = repositorySettings(repoId, "user", "repo", account);
+        settings.updateReviewSettings(null, null, null, false, true, "gpt-4o-mini");
+        PullRequest pr = PullRequest.builder()
+                .repositoryId(repoId).prNumber(prNumber).repositoryName("repo").githubAccount(account).headSha("head")
+                .build();
+
+        when(pullRequestRepository.findWithLockByRepositoryIdAndPrNumber(repoId, prNumber)).thenReturn(Optional.of(pr));
+        when(repositoryAiSettingsService.getRequired(repoId)).thenReturn(settings);
+        when(tokenEncryptionService.decryptToken("encrypted-token")).thenReturn("access-token");
+        when(githubService.getChangedFiles("access-token", "user", "repo", prNumber)).thenReturn(List.of());
+
+        // when
+        service.updateAiReview(repoId, prNumber, "{\"generalReview\":\"요약\",\"comments\":[]}",
+                PullRequest.ReviewStatus.COMPLETED, "head");
+
+        // then: 변경 파일 조회 → (락 트랜잭션 커밋) → GitHub 게시 순서
+        var inOrder = inOrder(githubService, transactionManager);
+        inOrder.verify(githubService).getChangedFiles("access-token", "user", "repo", prNumber);
+        inOrder.verify(transactionManager, atLeastOnce()).commit(any());
+        inOrder.verify(githubService).postPRComment(eq("access-token"), eq("user"), eq("repo"), eq(prNumber), anyString());
+        assertEquals(PullRequest.ReviewStatus.COMPLETED, pr.getStatus());
+    }
+
+    @Test
+    void failReviewDispatch_MarksActiveRunFailedInNewTransaction() {
+        // given
+        Long repoId = 1L;
+        Integer prNumber = 3;
+        GithubAccount account = GithubAccount.builder().loginId("user").build();
+        PullRequest pr = PullRequest.builder()
+                .repositoryId(repoId).repositoryName("repo").githubAccount(account).prNumber(prNumber)
+                .action("opened").status(PullRequest.ReviewStatus.PENDING).headSha("head").baseSha("base")
+                .build();
+        pr.markReviewStarted("head", "run-1");
+        when(pullRequestRepository.findWithLockByRepositoryIdAndPrNumber(repoId, prNumber)).thenReturn(Optional.of(pr));
+        when(repositoryAiSettingsService.getRequired(repoId)).thenReturn(repositorySettings(repoId, "user", "repo", account));
+
+        // when
+        pullRequestService.failReviewDispatch(repoId, prNumber, "head", "run-1");
+
+        // then
+        assertEquals(PullRequest.ReviewStatus.FAILED, pr.getStatus());
+        assertTrue(pr.getAiReview().contains("혼잡"));
+        verify(transactionManager).getTransaction(argThat(definition ->
+                definition.getPropagationBehavior() == org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW));
+        verify(notificationService).createNotification(account, NotificationType.REVIEW_FAILED, pr);
+    }
+
+    @Test
+    void review_ExcludesSensitiveFilesFromAiContext() {
+        // given
+        Long repoId = 1L;
+        Integer prNumber = 1;
+        GithubAccount account = GithubAccount.builder().loginId("user").build();
+        RepositoryAiSettings settings = repositorySettings(repoId, "user", "repo", account);
+        settings.updateOpenAiKey("encrypted-key");
+        settings.updateIgnorePatterns("");
+        PullRequest pr = PullRequest.builder()
+                .repositoryId(repoId).repositoryName("repo").githubAccount(account).prNumber(prNumber)
+                .action("opened").status(PullRequest.ReviewStatus.PENDING).headSha("head").baseSha("base")
+                .build();
+        PullRequestInfoDto prInfo = new PullRequestInfoDto();
+        PullRequestInfoDto.PullRequestRefDto head = new PullRequestInfoDto.PullRequestRefDto();
+        head.setSha("head");
+        prInfo.setHead(head);
+        prInfo.setState("open");
+
+        ChangedFileDto app = new ChangedFileDto("src/App.java", "modified", 1, 0, 1, 1, "s", "b", "r", "c", "+a");
+        ChangedFileDto env = new ChangedFileDto(".ENV.production", "added", 1, 0, 1, 1, "s", "b", "r", "c", "+KEY=secret");
+        ChangedFileDto pem = new ChangedFileDto("certs/Server.PEM", "added", 1, 0, 1, 1, "s", "b", "r", "c", "+---");
+
+        when(githubService.getRepositoryId("token", "user", "repo")).thenReturn(repoId);
+        when(pullRequestRepository.findWithLockByRepositoryIdAndPrNumber(repoId, prNumber)).thenReturn(Optional.of(pr));
+        when(githubService.getPullRequestInfo("token", "user", "repo", prNumber)).thenReturn(prInfo);
+        when(githubService.getChangedFiles("token", "user", "repo", prNumber)).thenReturn(List.of(app, env, pem));
+        when(repositoryAiSettingsService.getConfiguredForReview(repoId)).thenReturn(settings);
+        when(reviewContextService.buildReviewContext(any(), any(), any(), any(), any(), any(), anyList(), any(), anyList()))
+                .thenReturn(ReviewContextDto.builder().changedFiles(List.of()).relatedFiles(List.of()).build());
+
+        // when
+        pullRequestService.review("user", "repo", prNumber, "token", null);
+
+        // then
+        ArgumentCaptor<List<ChangedFileDto>> filesCaptor = ArgumentCaptor.forClass(List.class);
+        ArgumentCaptor<List<String>> ignoreCaptor = ArgumentCaptor.forClass(List.class);
+        verify(reviewContextService).buildReviewContext(any(), any(), any(), any(), any(), any(),
+                filesCaptor.capture(), any(), ignoreCaptor.capture());
+        assertEquals(List.of(app), filesCaptor.getValue());
+        assertTrue(ignoreCaptor.getValue().contains(".env*"));
+
+        ArgumentCaptor<Object> eventCaptor = ArgumentCaptor.forClass(Object.class);
+        verify(eventPublisher).publishEvent(eventCaptor.capture());
+        assertEquals(List.of(app), ((ReviewRequestDto) eventCaptor.getValue()).getChangedFiles());
+    }
+
+    @Test
+    void failAutoReviewDispatch_MarksOnlyPendingPrFailed() {
+        // given
+        Long repoId = 1L;
+        GithubAccount account = GithubAccount.builder().loginId("user").build();
+        PullRequest pending = PullRequest.builder()
+                .repositoryId(repoId).repositoryName("repo").githubAccount(account).prNumber(1)
+                .action("opened").status(PullRequest.ReviewStatus.PENDING).headSha("head").baseSha("base").build();
+        PullRequest inProgress = PullRequest.builder()
+                .repositoryId(repoId).repositoryName("repo").githubAccount(account).prNumber(2)
+                .action("opened").status(PullRequest.ReviewStatus.PENDING).headSha("head").baseSha("base").build();
+        inProgress.markReviewStarted("head", "manual-run");
+        when(pullRequestRepository.findWithLockByRepositoryIdAndPrNumber(repoId, 1)).thenReturn(Optional.of(pending));
+        when(pullRequestRepository.findWithLockByRepositoryIdAndPrNumber(repoId, 2)).thenReturn(Optional.of(inProgress));
+        when(repositoryAiSettingsService.getRequired(repoId)).thenReturn(repositorySettings(repoId, "user", "repo", account));
+
+        // when
+        pullRequestService.failAutoReviewDispatch(repoId, 1);
+        pullRequestService.failAutoReviewDispatch(repoId, 2);
+
+        // then
+        assertEquals(PullRequest.ReviewStatus.FAILED, pending.getStatus());
+        verify(notificationService).createNotification(account, NotificationType.REVIEW_FAILED, pending);
+        assertEquals(PullRequest.ReviewStatus.IN_PROGRESS, inProgress.getStatus()); // 수동 리뷰는 건드리지 않음
+        assertEquals("manual-run", inProgress.getReviewRunId());
+    }
+
+    @Test
+    void updateAiReview_SupersededRun_SkipsGithubPrefetch() {
+        // given
+        Long repoId = 1L;
+        Integer prNumber = 1;
+        GithubAccount account = GithubAccount.builder().loginId("user").accessToken("encrypted-token").build();
+        PullRequest pr = PullRequest.builder()
+                .repositoryId(repoId).repositoryName("repo").githubAccount(account).prNumber(prNumber)
+                .action("opened").status(PullRequest.ReviewStatus.PENDING).headSha("head").baseSha("base").build();
+        pr.markReviewStarted("head", "newer-run");
+        when(pullRequestRepository.findByRepositoryIdAndPrNumber(repoId, prNumber)).thenReturn(Optional.of(pr));
+        when(pullRequestRepository.findWithLockByRepositoryIdAndPrNumber(repoId, prNumber)).thenReturn(Optional.of(pr));
+
+        // when
+        pullRequestService.updateAiReview(repoId, prNumber, "{}", PullRequest.ReviewStatus.COMPLETED, "head", "old-run");
+
+        // then
+        verify(githubService, never()).getChangedFiles(any(), any(), any(), anyInt());
+        verify(tokenEncryptionService, never()).decryptToken(any());
+        assertEquals(PullRequest.ReviewStatus.IN_PROGRESS, pr.getStatus());
+        assertEquals("newer-run", pr.getReviewRunId());
     }
 }

@@ -1,5 +1,6 @@
 package com.seojs.aisenpai_backend.github.service;
 
+import com.seojs.aisenpai_backend.config.ClientIpResolver;
 import com.seojs.aisenpai_backend.github.entity.GithubAccount;
 import com.seojs.aisenpai_backend.github.repository.GithubAccountRepository;
 import jakarta.servlet.http.HttpServletRequest;
@@ -61,19 +62,11 @@ public class CustomOAuth2UserService extends DefaultOAuth2UserService {
         ServletRequestAttributes attrs = (ServletRequestAttributes) RequestContextHolder.getRequestAttributes();
         if (attrs != null) {
             HttpServletRequest request = attrs.getRequest();
-            ipAddress = getClientIp(request);
+            ipAddress = ClientIpResolver.resolve(request);
             userAgent = request.getHeader("User-Agent");
         }
 
         loginHistoryService.recordLogin(loginId, ipAddress, userAgent);
-    }
-
-    private String getClientIp(HttpServletRequest request) {
-        String xForwardedFor = request.getHeader("X-Forwarded-For");
-        if (xForwardedFor != null && !xForwardedFor.isEmpty()) {
-            return xForwardedFor.split(",")[0].trim();
-        }
-        return request.getRemoteAddr();
     }
 
     /**

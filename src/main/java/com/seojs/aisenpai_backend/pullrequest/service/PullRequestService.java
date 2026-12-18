@@ -32,7 +32,11 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
 import java.nio.file.FileSystems;
@@ -40,7 +44,10 @@ import java.nio.file.PathMatcher;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
+
+import com.seojs.aisenpai_backend.pullrequest.dto.AutoReviewRequestedEvent;
 
 import com.seojs.aisenpai_backend.github.dto.GithubApiCommentDto;
 
@@ -50,6 +57,8 @@ import com.seojs.aisenpai_backend.github.dto.GithubApiCommentDto;
 public class PullRequestService {
     private static final String STUCK_REVIEW_MESSAGE =
             "AI review failed: 리뷰 작업이 오래 응답하지 않아 실패 처리되었습니다. 다시 요청해 주세요.";
+    private static final String REVIEW_DISPATCH_FAILED_MESSAGE =
+            "AI review failed: 서버가 혼잡하여 리뷰를 시작하지 못했습니다. 잠시 후 다시 요청해 주세요.";
 
     private final PullRequestRepository pullRequestRepository;
     private final GithubService githubService;
@@ -63,9 +72,30 @@ public class PullRequestService {
     private final RepositoryAiSettingsService repositoryAiSettingsService;
     private final RepositoryCacheService repositoryCacheService;
     private final CodeGraphIndexService codeGraphIndexService;
+    private final PlatformTransactionManager transactionManager;
 
-    private record ReviewProcessingResult(
-            String accessToken,
+    /** 리뷰 시작 시점의 PR/설정 스냅샷 (트랜잭션 밖에서 사용하기 위해 값만 복사) */
+    private record ReviewStartSnapshot(
+            PullRequestInfoDto prInfo,
+            String headSha,
+            String encryptedOpenAiKey,
+            String model,
+            String systemPrompt,
+            List<String> ignorePatterns,
+            String detailLevel) {
+    }
+
+    private record AutoReviewTarget(String owner, String repositoryName, String accessToken, String model) {
+    }
+
+    /** 리뷰 결과를 GitHub에 게시할 계정/대상 저장소 */
+    private record PostingTarget(String accessToken, String owner, String repositoryName) {
+    }
+
+    /** 트랜잭션 커밋 후 GitHub에 게시할 리뷰 */
+    private record PendingGithubPost(
+            PostingTarget target,
+            Integer prNumber,
             AiReviewResponseDto aiResponse,
             List<ReviewCommentDto> enrichedComments) {
     }
@@ -115,7 +145,7 @@ public class PullRequestService {
     public List<ChangedFileDto> getPullRequestWithChanges(String owner, String repo, Integer prNumber,
             String accessToken) {
         Long repositoryId = githubService.getRepositoryId(accessToken, owner, repo);
-        PullRequest pr = findByRepositoryIdAndPrNumberOrThrow(repositoryId, prNumber);
+        findByRepositoryIdAndPrNumberOrThrow(repositoryId, prNumber); // 등록된 PR인지 확인
         return githubService.getChangedFiles(accessToken, owner, repo, prNumber);
     }
 
@@ -137,85 +167,68 @@ public class PullRequestService {
     }
 
     /**
-     * ai 리뷰 시작
+     * ai 리뷰 시작.
+     *
+     * GitHub API 호출(변경 파일, 트리, 파일 내용 수집)은 수 초가 걸리므로 PR row 락/DB 트랜잭션 밖에서 수행하고,
+     * 상태 검사와 상태 전이만 짧은 트랜잭션에서 처리한다.
+     * 1) 락 + 검사: PR 스냅샷 갱신, 리뷰 가능 여부 판단, 설정 스냅샷 확보
+     * 2) 트랜잭션 밖: 리뷰 컨텍스트 수집
+     * 3) 락 + 재검사: 그 사이 상태가 바뀌지 않았으면 IN_PROGRESS 전이 후 이벤트 발행(커밋 후 비동기 실행)
      */
-    @Transactional
-    public void review(String owner, String repo, Integer prNumber, String accessToken, String model) {
+    public boolean review(String owner, String repo, Integer prNumber, String accessToken, String model) {
         Long repositoryId = githubService.getRepositoryId(accessToken, owner, repo);
-        PullRequest pr = findWithLockByRepositoryIdAndPrNumberOrThrow(repositoryId, prNumber);
 
-        PullRequestInfoDto prInfo = githubService.getPullRequestInfo(accessToken, owner, repo, prNumber);
-        String currentHeadSha = extractHeadSha(prInfo, pr.getHeadSha());
-        String currentBaseSha = extractBaseSha(prInfo, pr.getBaseSha());
-        pr.updatePullRequestSnapshot(pr.getAction(), resolvePrState(prInfo, pr.getPrState()), currentHeadSha,
-                currentBaseSha);
+        ReviewStartSnapshot snapshot = inTransaction(txStatus -> {
+            PullRequest pr = findWithLockByRepositoryIdAndPrNumberOrThrow(repositoryId, prNumber);
+            // PR 정보는 락을 잡은 뒤 조회한다. 락 전에 조회하면 그 사이 커밋된 웹훅(새 head, closed)을
+            // 오래된 값으로 덮어쓸 수 있다. (GitHub 호출 1회만 락 안에서 수행)
+            PullRequestInfoDto prInfo = githubService.getPullRequestInfo(accessToken, owner, repo, prNumber);
+            String currentHeadSha = extractHeadSha(prInfo, pr.getHeadSha());
+            String currentBaseSha = extractBaseSha(prInfo, pr.getBaseSha());
+            pr.updatePullRequestSnapshot(pr.getAction(), resolvePrState(prInfo, pr.getPrState()), currentHeadSha,
+                    currentBaseSha);
 
-        if (pr.getPrState() != PullRequestState.OPEN) {
-            log.info("Skipping review request for PR #{} because PR state is {}", prNumber, pr.getPrState());
-            return;
-        }
-
-        if (pr.getStatus() == ReviewStatus.IN_PROGRESS && pr.isReviewForCurrentHead(currentHeadSha)) {
-            log.info("Skipping duplicate review request for PR #{} at head {}", prNumber, currentHeadSha);
-            return;
-        }
-
-        List<ChangedFileDto> changedFiles = githubService.getChangedFiles(accessToken, owner, repo, prNumber);
-
-        RepositoryAiSettings settings = repositoryAiSettingsService.getConfiguredForReview(repositoryId);
-        String reviewModel = hasText(model) ? model : settings.getOpenaiModel();
-        if (!owner.equals(settings.getOwner()) || !repo.equals(settings.getRepositoryName())) {
-            settings.updateRepository(owner, repo);
-        }
-
-        if (settings.getOpenAiKey() == null || settings.getOpenAiKey().isEmpty()) {
-            throw new OpenAiKeyNotSetEx("OpenAI API key is not set for this repository.");
-        }
-
-        List<String> ignorePatterns = settings.getIgnorePatternsAsList();
-        List<ChangedFileDto> filteredFiles = changedFiles;
-
-        if (!ignorePatterns.isEmpty()) {
-            List<PathMatcher> matchers = ignorePatterns.stream()
-                    .map(this::convertUserPatternToGlob)
-                    .map(pattern -> FileSystems.getDefault().getPathMatcher("glob:" + pattern))
-                    .toList();
-
-            filteredFiles = changedFiles.stream()
-                    .filter(file -> matchers.stream()
-                            .noneMatch(matcher -> matcher.matches(Paths.get(file.getFilename()))))
-                    .toList();
-        }
-
-        String reviewRunId = UUID.randomUUID().toString();
-        pr.markReviewStarted(currentHeadSha, reviewRunId);
-
-        // LLM 호출은 이벤트 리스너에서 수행
-        String systemPrompt = settings.buildSystemPrompt();
-        String encryptedOpenAiKey = settings.getOpenAiKey();
-
-        GitTreeResponseDto treeDto = null;
-        try {
-            String targetTreeSha = "HEAD";
-            if (prInfo != null && prInfo.getBase() != null && prInfo.getBase().getSha() != null) {
-                targetTreeSha = prInfo.getBase().getSha();
-                log.info("Found base branch SHA for PR #{}: {}", prNumber, targetTreeSha);
+            if (!isReviewable(pr, currentHeadSha)) {
+                return null;
             }
 
-            treeDto = githubService.getRepositoryTree(accessToken, owner, repo, targetTreeSha, true);
-            log.info("Successfully fetched repository tree context for PR #{}", prNumber);
-        } catch (Exception e) {
-            log.warn(
-                    "Failed to fetch repository tree context for PR #{}. Proceeding without structural context. Error: {}",
-                    prNumber, e.getMessage());
+            RepositoryAiSettings settings = repositoryAiSettingsService.getConfiguredForReview(repositoryId);
+            if (!owner.equals(settings.getOwner()) || !repo.equals(settings.getRepositoryName())) {
+                settings.updateRepository(owner, repo);
+            }
+            if (!hasText(settings.getOpenAiKey())) {
+                throw new OpenAiKeyNotSetEx("OpenAI API key is not set for this repository.");
+            }
+
+            return new ReviewStartSnapshot(
+                    prInfo,
+                    currentHeadSha,
+                    settings.getOpenAiKey(),
+                    hasText(model) ? model : settings.getOpenaiModel(),
+                    settings.buildSystemPrompt(),
+                    List.copyOf(settings.getIgnorePatternsAsList()),
+                    settings.getDetailLevel() != null ? settings.getDetailLevel().name() : null);
+        });
+
+        if (snapshot == null) {
+            return false;
         }
 
+        PullRequestInfoDto prInfo = snapshot.prInfo();
+        List<ChangedFileDto> changedFiles = githubService.getChangedFiles(accessToken, owner, repo, prNumber);
+        List<ChangedFileDto> filteredFiles = excludeSensitiveFiles(
+                filterIgnoredFiles(changedFiles, snapshot.ignorePatterns()), prNumber);
+        GitTreeResponseDto treeDto = fetchRepositoryTreeQuietly(accessToken, owner, repo, prNumber, prInfo);
+
+        // 비밀 파일 패턴은 연관 파일 후보에서도 제외되도록 ignore 패턴에 합친다
+        List<String> contextIgnorePatterns = new ArrayList<>(snapshot.ignorePatterns());
+        contextIgnorePatterns.addAll(ReviewToolPathPolicy.SENSITIVE_PATTERNS);
         ReviewContextDto reviewContext = reviewContextService.buildReviewContext(repositoryId, accessToken, owner, repo, prNumber,
-                prInfo, filteredFiles, treeDto, ignorePatterns);
+                prInfo, filteredFiles, treeDto, contextIgnorePatterns);
         ReviewContextDto.BudgetDto budget = reviewContext.getBudget();
         log.info("Review request context prepared. repositoryId={}, pr={}, model={}, detailLevel={}, changedFiles={}, "
                         + "relatedFiles={}, usedContentChars={}, usedContextChars={}",
-                repositoryId, prNumber, reviewModel, settings.getDetailLevel(),
+                repositoryId, prNumber, snapshot.model(), snapshot.detailLevel(),
                 reviewContext.getChangedFiles() != null ? reviewContext.getChangedFiles().size() : 0,
                 reviewContext.getRelatedFiles() != null ? reviewContext.getRelatedFiles().size() : 0,
                 budget != null ? budget.getUsedContentChars() : 0,
@@ -224,49 +237,222 @@ public class PullRequestService {
                 ? reviewContext.getRepositoryTree().getSummary()
                 : null;
 
-        eventPublisher.publishEvent(
-                new ReviewRequestDto(repositoryId, prNumber, filteredFiles, reviewModel, systemPrompt, encryptedOpenAiKey,
-                        repositoryTreeString, currentHeadSha, reviewRunId, reviewContext));
+        String reviewRunId = UUID.randomUUID().toString();
+        String encryptedGithubToken = tokenEncryptionService.encryptToken(accessToken);
+        ReviewRequestDto reviewRequest = ReviewRequestDto.builder()
+                .repositoryId(repositoryId)
+                .prNumber(prNumber)
+                .changedFiles(filteredFiles)
+                .model(snapshot.model())
+                .systemPrompt(snapshot.systemPrompt())
+                .encryptedOpenAiKey(snapshot.encryptedOpenAiKey())
+                .encryptedGithubToken(encryptedGithubToken)
+                .ignorePatterns(snapshot.ignorePatterns())
+                .repositoryTree(repositoryTreeString)
+                .reviewStartedHeadSha(snapshot.headSha())
+                .reviewRunId(reviewRunId)
+                .reviewContext(reviewContext)
+                .build();
+
+        return Boolean.TRUE.equals(inTransaction(txStatus -> {
+            PullRequest pr = findWithLockByRepositoryIdAndPrNumberOrThrow(repositoryId, prNumber);
+            if (!isReviewable(pr, snapshot.headSha())) {
+                return false;
+            }
+            if (!Objects.equals(pr.getHeadSha(), snapshot.headSha())) {
+                log.info("Skipping review start for PR #{} because head moved while collecting context. "
+                        + "collectedHead={}, currentHead={}", prNumber, snapshot.headSha(), pr.getHeadSha());
+                return false;
+            }
+            pr.markReviewStarted(snapshot.headSha(), reviewRunId);
+            // LLM 호출은 커밋 이후 이벤트 리스너(@TransactionalEventListener)에서 비동기로 수행
+            eventPublisher.publishEvent(reviewRequest);
+            return true;
+        }));
+    }
+
+    /**
+     * 리뷰 작업을 실행기에 제출하지 못했을 때(실행기 포화) IN_PROGRESS를 FAILED로 되돌린다.
+     * 커밋이 끝난 트랜잭션의 AFTER_COMMIT 리스너에서 호출되므로 반드시 새 트랜잭션에서 실행한다.
+     */
+    public void failReviewDispatch(Long repositoryId, Integer prNumber, String reviewStartedHeadSha,
+            String reviewRunId) {
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        template.executeWithoutResult(txStatus -> applyAiReviewResult(repositoryId, prNumber,
+                REVIEW_DISPATCH_FAILED_MESSAGE, ReviewStatus.FAILED, reviewStartedHeadSha, reviewRunId, null, null,
+                null));
+    }
+
+    /**
+     * 자동 리뷰 작업을 실행기에 제출하지 못했을 때, 아직 리뷰가 시작되지 않은(PENDING) PR만 FAILED로 표시하고 알린다.
+     * (그 사이 수동 리뷰가 시작됐다면 건드리지 않는다)
+     */
+    public void failAutoReviewDispatch(Long repositoryId, Integer prNumber) {
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        template.executeWithoutResult(txStatus -> {
+            PullRequest pr = findWithLockByRepositoryIdAndPrNumberOrThrow(repositoryId, prNumber);
+            if (pr.getStatus() != ReviewStatus.PENDING) {
+                return;
+            }
+            pr.markReviewFailed(REVIEW_DISPATCH_FAILED_MESSAGE, pr.getHeadSha());
+            notificationService.createNotification(notificationAccountFor(pr), NotificationType.REVIEW_FAILED, pr);
+        });
+    }
+
+    /**
+     * 자동 리뷰 실행 (웹훅 트랜잭션 커밋 후 비동기로 호출된다).
+     */
+    public void runAutoReview(Long repositoryId, Integer prNumber) {
+        AutoReviewTarget target = inReadOnlyTransaction(txStatus -> {
+            RepositoryAiSettings settings = repositoryAiSettingsService.getRequired(repositoryId);
+            GithubAccount postingAccount = settings.getPostingAccount();
+            if (!Boolean.TRUE.equals(settings.getAutoReviewEnabled()) || postingAccount == null) {
+                return null;
+            }
+            return new AutoReviewTarget(settings.getOwner(), settings.getRepositoryName(),
+                    tokenEncryptionService.decryptToken(postingAccount.getAccessToken()), settings.getOpenaiModel());
+        });
+        if (target == null) {
+            return;
+        }
+        if (review(target.owner(), target.repositoryName(), prNumber, target.accessToken(), target.model())) {
+            log.info("Auto review triggered for PR #{} in {}/{}", prNumber, target.owner(), target.repositoryName());
+        }
+    }
+
+    private boolean isReviewable(PullRequest pr, String currentHeadSha) {
+        if (pr.getPrState() != PullRequestState.OPEN) {
+            log.info("Skipping review request for PR #{} because PR state is {}", pr.getPrNumber(), pr.getPrState());
+            return false;
+        }
+        if (pr.getStatus() == ReviewStatus.IN_PROGRESS
+                && Objects.equals(pr.getReviewStartedHeadSha(), currentHeadSha)) {
+            log.info("Skipping duplicate review request for PR #{} at head {}", pr.getPrNumber(), currentHeadSha);
+            return false;
+        }
+        return true;
+    }
+
+    private List<ChangedFileDto> filterIgnoredFiles(List<ChangedFileDto> changedFiles, List<String> ignorePatterns) {
+        if (ignorePatterns.isEmpty()) {
+            return changedFiles;
+        }
+        List<PathMatcher> matchers = ignorePatterns.stream()
+                .map(this::convertUserPatternToGlob)
+                .map(pattern -> FileSystems.getDefault().getPathMatcher("glob:" + pattern))
+                .toList();
+        return changedFiles.stream()
+                .filter(file -> matchers.stream()
+                        .noneMatch(matcher -> matcher.matches(Paths.get(file.getFilename()))))
+                .toList();
+    }
+
+    /**
+     * 비밀 파일(.env, *.pem 등)의 diff는 외부 LLM으로 보내지 않는다. (저장소 ignore 설정과 무관하게 항상 적용)
+     */
+    private List<ChangedFileDto> excludeSensitiveFiles(List<ChangedFileDto> files, Integer prNumber) {
+        ReviewToolPathPolicy policy = new ReviewToolPathPolicy(List.of());
+        List<ChangedFileDto> safeFiles = files.stream()
+                .filter(file -> !policy.isSensitive(file.getFilename()))
+                .toList();
+        if (safeFiles.size() != files.size()) {
+            log.warn("Excluded {} sensitive file(s) from AI review context for PR #{}",
+                    files.size() - safeFiles.size(), prNumber);
+        }
+        return safeFiles;
+    }
+
+    private GitTreeResponseDto fetchRepositoryTreeQuietly(String accessToken, String owner, String repo,
+            Integer prNumber, PullRequestInfoDto prInfo) {
+        try {
+            String targetTreeSha = "HEAD";
+            if (prInfo != null && prInfo.getBase() != null && prInfo.getBase().getSha() != null) {
+                targetTreeSha = prInfo.getBase().getSha();
+                log.info("Found base branch SHA for PR #{}: {}", prNumber, targetTreeSha);
+            }
+            GitTreeResponseDto treeDto = githubService.getRepositoryTree(accessToken, owner, repo, targetTreeSha, true);
+            log.info("Successfully fetched repository tree context for PR #{}", prNumber);
+            return treeDto;
+        } catch (Exception e) {
+            log.warn(
+                    "Failed to fetch repository tree context for PR #{}. Proceeding without structural context. Error: {}",
+                    prNumber, e.getMessage());
+            return null;
+        }
+    }
+
+    private <T> T inTransaction(TransactionCallback<T> action) {
+        return new TransactionTemplate(transactionManager).execute(action);
+    }
+
+    private <T> T inReadOnlyTransaction(TransactionCallback<T> action) {
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        template.setReadOnly(true);
+        return template.execute(action);
     }
 
     /**
      * ai 리뷰 결과 업데이트
      */
-    @Transactional
     public void updateAiReview(Long repositoryId, Integer prNumber, String aiReview,
             ReviewStatus status) {
         updateAiReview(repositoryId, prNumber, aiReview, status, null);
     }
 
-    @Transactional
     public void updateAiReview(Long repositoryId, Integer prNumber, String aiReview,
             ReviewStatus status, String reviewStartedHeadSha) {
         updateAiReview(repositoryId, prNumber, aiReview, status, reviewStartedHeadSha, null);
     }
 
-    @Transactional
     public void updateAiReview(Long repositoryId, Integer prNumber, String aiReview,
             ReviewStatus status, String reviewStartedHeadSha, String reviewRunId) {
         updateAiReview(repositoryId, prNumber, aiReview, status, reviewStartedHeadSha, reviewRunId, null);
     }
 
-    @Transactional
+    /**
+     * 리뷰 결과 반영.
+     * 코멘트 앵커링용 변경 파일 조회와 GitHub 게시는 PR row 락 밖에서 수행한다.
+     * (락 보유 시간 최소화 + DB 커밋 실패 시 GitHub에만 댓글이 남는 상황 방지)
+     */
     public void updateAiReview(Long repositoryId, Integer prNumber, String aiReview,
             ReviewStatus status, String reviewStartedHeadSha, String reviewRunId, ReviewContextDto reviewContext) {
+        PostingTarget postingTarget = null;
+        List<ChangedFileDto> changedFiles = null;
+        if (status == ReviewStatus.COMPLETED && !isKnownInactiveRun(repositoryId, prNumber, reviewRunId)) {
+            postingTarget = resolvePostingTarget(repositoryId);
+            changedFiles = fetchChangedFilesForAnchoring(postingTarget, prNumber);
+        }
+
+        PostingTarget finalPostingTarget = postingTarget;
+        List<ChangedFileDto> finalChangedFiles = changedFiles;
+        PendingGithubPost pendingPost = inTransaction(txStatus -> applyAiReviewResult(repositoryId, prNumber,
+                aiReview, status, reviewStartedHeadSha, reviewRunId, reviewContext, finalPostingTarget,
+                finalChangedFiles));
+
+        if (pendingPost != null) {
+            processAndPostReview(pendingPost);
+        }
+    }
+
+    private PendingGithubPost applyAiReviewResult(Long repositoryId, Integer prNumber, String aiReview,
+            ReviewStatus status, String reviewStartedHeadSha, String reviewRunId, ReviewContextDto reviewContext,
+            PostingTarget postingTarget, List<ChangedFileDto> changedFiles) {
         PullRequest pr = findWithLockByRepositoryIdAndPrNumberOrThrow(repositoryId, prNumber);
 
         if (reviewRunId != null && !reviewRunId.equals(pr.getReviewRunId())) {
             log.info("Ignoring review completion for inactive job. repositoryId={}, pr={}, completedRun={}, "
                             + "activeRun={}, status={}", repositoryId, prNumber, reviewRunId, pr.getReviewRunId(),
                     pr.getStatus());
-            return;
+            return null;
         }
 
         if (reviewStartedHeadSha != null && pr.getPrState() != PullRequestState.OPEN) {
             pr.markReviewStale(aiReview);
             log.info("Marked review for PR #{} as stale because PR state is {}. reviewedHead={}", prNumber,
                     pr.getPrState(), reviewStartedHeadSha);
-            return;
+            return null;
         }
 
         if (reviewStartedHeadSha != null && !pr.isReviewForCurrentHead(reviewStartedHeadSha)) {
@@ -274,12 +460,12 @@ public class PullRequestService {
                 log.info("Ignoring stale review completion for PR #{} because a newer review is in progress. "
                         + "completedHead={}, activeReviewHead={}, currentHead={}", prNumber, reviewStartedHeadSha,
                         pr.getReviewStartedHeadSha(), pr.getHeadSha());
-                return;
+                return null;
             }
             pr.markReviewStale(aiReview);
             log.info("Marked stale review for PR #{}. reviewedHead={}, currentHead={}", prNumber,
                     reviewStartedHeadSha, pr.getHeadSha());
-            return;
+            return null;
         }
 
         if (status == ReviewStatus.COMPLETED) {
@@ -295,22 +481,81 @@ public class PullRequestService {
         GithubAccount account = settings.getPostingAccount() != null ? settings.getPostingAccount() : pr.getGithubAccount();
 
         if (status == ReviewStatus.COMPLETED) {
-            ReviewProcessingResult reviewProcessingResult = prepareReviewForDisplay(settings, pr, aiReview, reviewContext);
+            PendingGithubPost validatedReview = prepareReviewForDisplay(pr, aiReview, reviewContext, postingTarget,
+                    changedFiles);
 
             notificationService.createNotification(
                     account,
                     NotificationType.REVIEW_COMPLETE,
                     pr);
 
-            // GitHub PR에 댓글 자동 게시
+            // GitHub PR 자동 게시는 커밋 후 수행
             if (Boolean.TRUE.equals(settings.getAutoPostToGithub())) {
-                processAndPostReview(settings, pr, aiReview, reviewProcessingResult);
+                if (validatedReview == null) {
+                    log.warn("Skipping GitHub auto post for PR #{} because AI review could not be validated",
+                            pr.getPrNumber());
+                }
+                return validatedReview;
             }
         } else if (status == ReviewStatus.FAILED) {
             notificationService.createNotification(
                     account,
                     NotificationType.REVIEW_FAILED,
                     pr);
+        }
+        return null;
+    }
+
+    /**
+     * 락 없이 읽어 이미 다른 실행으로 교체된 리뷰인지 확인한다. 확실히 비활성일 때만 true
+     * (최종 판단은 applyAiReviewResult의 락 안에서 다시 한다) — 버려질 결과를 위한 GitHub 호출을 줄인다.
+     */
+    private boolean isKnownInactiveRun(Long repositoryId, Integer prNumber, String reviewRunId) {
+        if (reviewRunId == null) {
+            return false;
+        }
+        try {
+            Boolean inactive = inReadOnlyTransaction(txStatus -> pullRequestRepository
+                    .findByRepositoryIdAndPrNumber(repositoryId, prNumber)
+                    .map(pr -> !reviewRunId.equals(pr.getReviewRunId()) || pr.getPrState() != PullRequestState.OPEN)
+                    .orElse(false));
+            return Boolean.TRUE.equals(inactive);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private PostingTarget resolvePostingTarget(Long repositoryId) {
+        try {
+            return inReadOnlyTransaction(txStatus -> {
+                RepositoryAiSettings settings = repositoryAiSettingsService.getRequired(repositoryId);
+                GithubAccount postingAccount = settings != null ? settings.getPostingAccount() : null;
+                if (postingAccount == null) {
+                    log.warn("Repository settings for repositoryId={} have no posting account", repositoryId);
+                    return null;
+                }
+                String accessToken = tokenEncryptionService.decryptToken(postingAccount.getAccessToken());
+                if (accessToken == null) {
+                    return null;
+                }
+                return new PostingTarget(accessToken, settings.getOwner(), settings.getRepositoryName());
+            });
+        } catch (Exception e) {
+            log.warn("Failed to resolve posting account for repositoryId={}: {}", repositoryId, e.getMessage());
+            return null;
+        }
+    }
+
+    private List<ChangedFileDto> fetchChangedFilesForAnchoring(PostingTarget postingTarget, Integer prNumber) {
+        if (postingTarget == null) {
+            return null;
+        }
+        try {
+            return githubService.getChangedFiles(postingTarget.accessToken(), postingTarget.owner(),
+                    postingTarget.repositoryName(), prNumber);
+        } catch (Exception e) {
+            log.warn("Failed to fetch changed files for anchoring PR #{}: {}", prNumber, e.getMessage());
+            return null;
         }
     }
 
@@ -341,8 +586,14 @@ public class PullRequestService {
         }
     }
 
-    private ReviewProcessingResult prepareReviewForDisplay(RepositoryAiSettings settings, PullRequest pr, String aiReview, ReviewContextDto reviewContext) {
+    private PendingGithubPost prepareReviewForDisplay(PullRequest pr, String aiReview, ReviewContextDto reviewContext,
+            PostingTarget postingTarget, List<ChangedFileDto> changedFiles) {
         try {
+            if (postingTarget == null || changedFiles == null) {
+                log.warn("Skipping review normalization for PR #{}: posting account or changed files unavailable",
+                        pr.getPrNumber());
+                return null;
+            }
             String sanitizedAiReview = sanitizeAiReview(aiReview);
             AiReviewResponseDto aiResponse = objectMapper.readValue(sanitizedAiReview, AiReviewResponseDto.class);
 
@@ -359,19 +610,10 @@ public class PullRequestService {
                         .build();
             }
 
-            GithubAccount postingAccount = settings.getPostingAccount();
-            if (postingAccount == null) {
-                log.warn("Repository settings for {}/{} have no posting account", settings.getOwner(),
-                        settings.getRepositoryName());
-                return null;
-            }
-            String accessToken = tokenEncryptionService.decryptToken(postingAccount.getAccessToken());
-            List<ChangedFileDto> changedFiles = githubService.getChangedFiles(accessToken,
-                    settings.getOwner(), pr.getRepositoryName(), pr.getPrNumber());
             ReviewFindingValidationService.ValidationResult validationResult = reviewFindingValidationService.validate(
                     aiResponse, changedFiles);
             saveEnrichedReviewToDb(pr, validationResult.aiResponse());
-            return new ReviewProcessingResult(accessToken, validationResult.aiResponse(),
+            return new PendingGithubPost(postingTarget, pr.getPrNumber(), validationResult.aiResponse(),
                     validationResult.anchoredComments());
         } catch (Exception e) {
             log.warn("Failed to normalize AI review for PR #{}: {}", pr.getPrNumber(), e.getMessage());
@@ -420,24 +662,15 @@ public class PullRequestService {
     /**
      * AI 리뷰를 처리하고 GitHub에 게시 (파싱 및 분기 처리)
      */
-    private void processAndPostReview(RepositoryAiSettings settings, PullRequest pr, String aiReview,
-            ReviewProcessingResult reviewProcessingResult) {
+    private void processAndPostReview(PendingGithubPost post) {
         try {
-            if (reviewProcessingResult == null) {
-                log.warn("Skipping GitHub auto post for PR #{} because AI review could not be validated",
-                        pr.getPrNumber());
-                return;
-            }
-
-            if (!reviewProcessingResult.enrichedComments().isEmpty()) {
-                postCommentsToGitHub(reviewProcessingResult.accessToken(), settings, pr,
-                        reviewProcessingResult.aiResponse(), reviewProcessingResult.enrichedComments());
+            if (!post.enrichedComments().isEmpty()) {
+                postCommentsToGitHub(post);
             } else {
-                postGeneralComment(reviewProcessingResult.accessToken(), settings, pr,
-                        defaultGeneralReview(reviewProcessingResult.aiResponse().getGeneralReview()));
+                postGeneralComment(post, defaultGeneralReview(post.aiResponse().getGeneralReview()));
             }
         } catch (Exception e) {
-            log.warn("Failed to process and post review to GitHub PR #{}: {}", pr.getPrNumber(), e.getMessage());
+            log.warn("Failed to process and post review to GitHub PR #{}: {}", post.prNumber(), e.getMessage());
         }
     }
 
@@ -453,8 +686,10 @@ public class PullRequestService {
         pr.updateAiReview(updatedJson);
     }
 
-    private void postCommentsToGitHub(String accessToken, RepositoryAiSettings settings, PullRequest pr,
-            AiReviewResponseDto aiResponse, List<ReviewCommentDto> enrichedComments) {
+    private void postCommentsToGitHub(PendingGithubPost post) {
+        AiReviewResponseDto aiResponse = post.aiResponse();
+        List<ReviewCommentDto> enrichedComments = post.enrichedComments();
+        PostingTarget target = post.target();
         List<GithubApiCommentDto> commentsToPost = enrichedComments.stream()
                 .filter(c -> c.getLine() != null && isValidReviewComment(c))
                 .map(c -> GithubApiCommentDto.builder()
@@ -476,8 +711,8 @@ public class PullRequestService {
                     .build();
 
             try {
-                githubService.postPRReview(accessToken, settings.getOwner(), pr.getRepositoryName(),
-                        pr.getPrNumber(), reviewRequest);
+                githubService.postPRReview(target.accessToken(), target.owner(), target.repositoryName(),
+                        post.prNumber(), reviewRequest);
             } catch (Exception e) {
                 log.warn("Failed to post inline review: {}", e.getMessage());
                 inlinePostFailed = true;
@@ -502,9 +737,9 @@ public class PullRequestService {
                     : "")
                     + "### 추가 코멘트\n"
                     + manualFallback;
-            postGeneralComment(accessToken, settings, pr, fallbackBody);
+            postGeneralComment(post, fallbackBody);
         } else if (commentsToPost.isEmpty()) {
-            postGeneralComment(accessToken, settings, pr, defaultGeneralReview(aiResponse.getGeneralReview()));
+            postGeneralComment(post, defaultGeneralReview(aiResponse.getGeneralReview()));
         }
     }
 
@@ -542,9 +777,10 @@ public class PullRequestService {
     /**
      * 일반 코멘트 게시
      */
-    private void postGeneralComment(String accessToken, RepositoryAiSettings settings, PullRequest pr, String body) {
+    private void postGeneralComment(PendingGithubPost post, String body) {
         String formattedReview = formatReviewForGithub(body);
-        githubService.postPRComment(accessToken, settings.getOwner(), pr.getRepositoryName(), pr.getPrNumber(),
+        PostingTarget target = post.target();
+        githubService.postPRComment(target.accessToken(), target.owner(), target.repositoryName(), post.prNumber(),
                 formattedReview);
     }
 
@@ -617,7 +853,10 @@ public class PullRequestService {
         if (prInfo == null || prInfo.getState() == null) {
             return fallback != null ? fallback : PullRequestState.OPEN;
         }
-        return "closed".equals(prInfo.getState()) ? PullRequestState.CLOSED : PullRequestState.OPEN;
+        if ("closed".equals(prInfo.getState())) {
+            return Boolean.TRUE.equals(prInfo.getMerged()) ? PullRequestState.MERGED : PullRequestState.CLOSED;
+        }
+        return PullRequestState.OPEN;
     }
 
     /**
@@ -720,7 +959,7 @@ public class PullRequestService {
     /**
      * 새 PR 생성
      */
-    private void createNewPullRequest(Long repoId, String repoName, String loginId, Integer prNumber, String action,
+    private void createNewPullRequest(Long repoId, String repoName, String owner, Integer prNumber, String action,
             String title, PullRequestState prState, String headSha, String baseSha) {
         RepositoryAiSettings settings = repositoryAiSettingsService.getRequired(repoId);
         GithubAccount githubAccount = settings.getPostingAccount();
@@ -749,15 +988,8 @@ public class PullRequestService {
                 newPr);
 
         if (Boolean.TRUE.equals(settings.getAutoReviewEnabled())) {
-            try {
-                String accessToken = tokenEncryptionService.decryptToken(githubAccount.getAccessToken());
-                String model = settings.getOpenaiModel();
-                review(settings.getOwner(), repoName, prNumber, accessToken, model);
-                log.info("Auto review triggered for PR #{} in {}/{}", prNumber, settings.getOwner(), repoName);
-            } catch (Exception e) {
-                log.warn("Auto review failed for PR #{} in {}/{}: {}", prNumber, settings.getOwner(), repoName,
-                        e.getMessage());
-            }
+            // 웹훅 응답(GitHub 10초 제한)을 지연시키지 않도록 커밋 후 비동기로 실행
+            eventPublisher.publishEvent(new AutoReviewRequestedEvent(repoId, prNumber));
         }
     }
 }

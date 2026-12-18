@@ -4,6 +4,10 @@ import com.seojs.aisenpai_backend.github.service.CustomOAuth2UserService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.web.authentication.HttpStatusEntryPoint;
+import org.springframework.security.web.servlet.util.matcher.PathPatternRequestMatcher;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.oauth2.client.OAuth2AuthorizedClientService;
@@ -32,12 +36,20 @@ public class SecurityConfig {
                                 .cors(cors -> cors.configurationSource(corsConfigurationSource())) // CORS 적용
                                 .csrf(csrf -> csrf.ignoringRequestMatchers("/api/**", "/h2-console/**",
                                                 "/oauth2/logout"))
-                                .headers(headers -> headers.frameOptions(frameOptions -> frameOptions.disable()))
+                                // h2-console(로컬) iframe만 허용하고 외부 사이트의 iframe 삽입(클릭재킹)은 차단
+                                .headers(headers -> headers.frameOptions(frameOptions -> frameOptions.sameOrigin()))
+                                // API 요청은 GitHub 로그인 페이지로 302 리다이렉트하지 않고 401을 반환
+                                // (XHR이 리다이렉트를 따라가면 CORS 오류로 보여 프론트에서 원인을 구분할 수 없음)
+                                .exceptionHandling(exceptions -> exceptions.defaultAuthenticationEntryPointFor(
+                                                new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED),
+                                                PathPatternRequestMatcher.withDefaults().matcher("/api/**")))
                                 .addFilterAfter(new GitHubTokenValidationFilter(authorizedClientService),
                                                 BasicAuthenticationFilter.class)
                                 .authorizeHttpRequests(authorize -> authorize
                                                 .requestMatchers("/api/github/status", "/oauth2/**").permitAll()
                                                 .requestMatchers("/api/github/webhook/**").permitAll()
+                                                // 비로그인 랜딩 페이지 방문도 집계
+                                                .requestMatchers(HttpMethod.POST, "/api/analytics/pageview").permitAll()
                                                 .requestMatchers("/css/**", "/js/**", "/images/**", "/static/**",
                                                                 "/public/**")
                                                 .permitAll()

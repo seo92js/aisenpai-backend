@@ -13,7 +13,7 @@ public class PageViewService {
 
     private final PageViewLogRepository pageViewLogRepository;
 
-    @Async
+    @Async("analyticsExecutor")
     @Transactional
     public void recordPageView(String sessionId, String path, String ipAddress, String userAgent) {
         PageViewLog log = PageViewLog.builder()
