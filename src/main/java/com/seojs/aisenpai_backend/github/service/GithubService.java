@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -38,6 +39,10 @@ import java.util.stream.Collectors;
 @Service
 public class GithubService {
     private static final int GITHUB_PAGE_SIZE = 100;
+    /** GitHub 검색 쿼리 최대 길이는 256자. 뒤에 붙는 repo: qualifier 길이를 고려해 여유를 둔다. */
+    private static final int MAX_SEARCH_QUERY_CHARS = 128;
+    /** 단어 경계(따옴표, 괄호, - 등 포함) 뒤에 오는 repo:/org:/user: qualifier */
+    private static final Pattern SEARCH_SCOPE_QUALIFIER = Pattern.compile("(?i)(?:^|[^\\w])(?:repo|org|user):");
 
     private final WebClient.Builder webClientBuilder;
     private final GithubAccountRepository githubAccountRepository;
@@ -342,15 +347,15 @@ public class GithubService {
      */
     public JsonNode searchCode(String accessToken, String owner, String repo, String query) {
         try {
-            String q = query + " repo:" + owner + "/" + repo;
+            String q = sanitizeSearchQuery(query) + " repo:" + owner + "/" + repo;
             return webClientBuilder.build()
                     .get()
                     .uri(uriBuilder -> uriBuilder
                             .scheme("https")
                             .host("api.github.com")
                             .path("/search/code")
-                            .queryParam("q", q)
-                            .build())
+                            .queryParam("q", "{q}")
+                            .build(q))
                     .header("Authorization", "Bearer " + accessToken)
                     .header("Accept", "application/vnd.github.v3+json")
                     .retrieve()
@@ -360,6 +365,24 @@ public class GithubService {
             log.error("Failed to search code in {}/{} for query '{}': {}", owner, repo, query, e.getMessage());
             throw handleGitHubException("Failed to search code", e);
         }
+    }
+
+    /**
+     * 검색 범위를 바꾸는 qualifier(repo:, org:, user:)를 제거한다.
+     * GitHub는 repo: qualifier가 여러 개면 OR로 해석하므로, 그대로 두면 LLM(프롬프트 인젝션)이
+     * 토큰 소유자의 다른 저장소까지 검색할 수 있다.
+     */
+    public static String sanitizeSearchQuery(String query) {
+        if (query == null) {
+            return "";
+        }
+        // 따옴표/괄호로 감싸는 우회를 막기 위해 qualifier가 포함된 토큰은 통째로 제거한다
+        String sanitized = Arrays.stream(query.trim().split("\\s+"))
+                .filter(token -> !SEARCH_SCOPE_QUALIFIER.matcher(token).find())
+                .collect(Collectors.joining(" "));
+        return sanitized.length() > MAX_SEARCH_QUERY_CHARS
+                ? sanitized.substring(0, MAX_SEARCH_QUERY_CHARS)
+                : sanitized;
     }
 
     /**

@@ -10,6 +10,7 @@ public class PullRequestInfoDto {
     private Long id;
     private Integer number;
     private String state;
+    private Boolean merged;
 
     @JsonProperty("head")
     private PullRequestRefDto head;

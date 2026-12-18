@@ -1,5 +1,6 @@
 package com.seojs.aisenpai_backend.pullrequest.controller;
 
+import com.seojs.aisenpai_backend.exception.InvalidGithubTokenException;
 import com.seojs.aisenpai_backend.github.dto.GitRepositoryResponseDto;
 import com.seojs.aisenpai_backend.github.entity.RepositoryAiSettings;
 import com.seojs.aisenpai_backend.github.service.GithubService;
@@ -38,7 +39,7 @@ public class CodeGraphAdminApiController {
 
         OAuth2AuthorizedClient authorizedClient = authorizedClientService.loadAuthorizedClient("github", principal.getName());
         if (authorizedClient == null || authorizedClient.getAccessToken() == null) {
-            throw new SecurityException("GitHub authentication is required.");
+            throw new InvalidGithubTokenException("GitHub authentication is required.");
         }
         String accessToken = authorizedClient.getAccessToken().getTokenValue();
 
@@ -53,7 +54,7 @@ public class CodeGraphAdminApiController {
         String latestSha = githubService.getLatestCommitSha(accessToken, owner, repo, defaultBranch);
 
         if (latestSha == null || latestSha.isBlank()) {
-            throw new IllegalArgumentException("Failed to resolve latest commit SHA for branch: " + defaultBranch);
+            throw new IllegalStateException("Failed to resolve latest commit SHA for branch: " + defaultBranch);
         }
 
         log.info("Manual reindex triggered by user {} for repositoryId={}, branch={}, sha={}",

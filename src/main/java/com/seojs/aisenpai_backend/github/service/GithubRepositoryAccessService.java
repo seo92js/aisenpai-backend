@@ -1,5 +1,6 @@
 package com.seojs.aisenpai_backend.github.service;
 
+import com.seojs.aisenpai_backend.exception.InvalidGithubTokenException;
 import com.seojs.aisenpai_backend.github.dto.GitRepositoryResponseDto;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.oauth2.client.OAuth2AuthorizedClient;
@@ -53,7 +54,7 @@ public class GithubRepositoryAccessService {
         OAuth2AuthorizedClient authorizedClient = authorizedClientService.loadAuthorizedClient("github",
                 principal.getName());
         if (authorizedClient == null || authorizedClient.getAccessToken() == null) {
-            throw new SecurityException("GitHub login is required.");
+            throw new InvalidGithubTokenException("GitHub login is required.");
         }
         return authorizedClient.getAccessToken().getTokenValue();
     }
